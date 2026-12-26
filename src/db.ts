@@ -1,12 +1,16 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_ICON } from "./icons";
 
-export const ROOT = join(import.meta.dir, "..");
-mkdirSync(join(ROOT, "data"), { recursive: true });
+// On Vercel the project folder is read-only; only /tmp can be written.
+const ON_VERCEL = Boolean(process.env.VERCEL);
+export const ROOT = ON_VERCEL ? process.cwd() : join(import.meta.dir, "..");
+const DATA_DIR = ON_VERCEL ? join(tmpdir(), "syllabi") : join(ROOT, "data");
+mkdirSync(DATA_DIR, { recursive: true });
 
-export const db = new Database(join(ROOT, "data", "app.db"), { create: true });
+export const db = new Database(join(DATA_DIR, "app.db"), { create: true });
 db.exec("PRAGMA journal_mode = WAL");
 db.exec("PRAGMA foreign_keys = ON");
 
