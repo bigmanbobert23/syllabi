@@ -1,8 +1,7 @@
-import { join } from "node:path";
+import { FAVICON_PNG_BASE64, LOGO_PNG_BASE64, STYLES_CSS } from "./assets";
 import {
   CATEGORIES,
   LEVELS,
-  ROOT,
   TIERS,
   TIER_ORDER,
   addEnrollment,
@@ -63,6 +62,10 @@ function redirect(location: string, cookie?: string): Response {
   const headers = new Headers({ location });
   if (cookie) headers.append("set-cookie", cookie);
   return new Response(null, { status: 303, headers });
+}
+
+function pngBytes(base64: string): Uint8Array {
+  return Uint8Array.from(atob(base64), (ch) => ch.charCodeAt(0));
 }
 
 function noticeFrom(url: URL): string | null {
@@ -141,17 +144,17 @@ async function handle(req: Request): Promise<Response> {
 
   /* ---------- static ---------- */
   if (method === "GET" && path === "/styles.css") {
-    return new Response(Bun.file(join(ROOT, "src", "public", "styles.css")), {
+    return new Response(STYLES_CSS, {
       headers: { "content-type": "text/css; charset=utf-8", "cache-control": "no-cache" },
     });
   }
   if (method === "GET" && path === "/favicon.png") {
-    return new Response(Bun.file(join(ROOT, "src", "public", "favicon.png")), {
+    return new Response(pngBytes(FAVICON_PNG_BASE64), {
       headers: { "content-type": "image/png", "cache-control": "no-cache" },
     });
   }
   if (method === "GET" && path === "/logo.png") {
-    return new Response(Bun.file(join(ROOT, "src", "public", "logo.png")), {
+    return new Response(pngBytes(LOGO_PNG_BASE64), {
       headers: { "content-type": "image/png", "cache-control": "no-cache" },
     });
   }

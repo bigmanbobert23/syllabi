@@ -5,7 +5,8 @@
   "description": "Syllabi — a minimal marketplace where people sell courses and boost their listings.",
   "scripts": {
     "dev": "bun --hot src/server.ts",
-    "start": "bun src/server.ts"
+    "start": "bun src/server.ts",
+    "embed-assets": "bun scripts/embed-assets.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.5.0"
