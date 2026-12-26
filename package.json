@@ -1,0 +1,10 @@
+{
+  "name": "syllabi",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Syllabi — a minimal marketplace where people sell courses and boost their listings.",
+  "scripts": {
+    "dev": "bun --hot src/server.ts",
+    "start": "bun src/server.ts"
+  }
+}
