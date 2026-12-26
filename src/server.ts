@@ -140,7 +140,7 @@ async function handle(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;
   const method = req.method;
-  const user = currentUser(req);
+  const user = await currentUser(req);
 
   /* ---------- static ---------- */
   if (method === "GET" && path === "/styles.css") {
@@ -165,7 +165,7 @@ async function handle(req: Request): Promise<Response> {
     const catParam = url.searchParams.get("cat") ?? "";
     const cat = (CATEGORIES as readonly string[]).includes(catParam) ? catParam : "";
     const needle = q.toLowerCase();
-    const all = listCourses().filter((c) => {
+    const all = (await listCourses()).filter((c) => {
       if (cat && c.category !== cat) return false;
       if (!needle) return true;
       return (
@@ -199,7 +199,7 @@ async function handle(req: Request): Promise<Response> {
     const email = String(form.get("email") ?? "").trim().toLowerCase();
     const password = String(form.get("password") ?? "");
     const next = String(form.get("next") ?? "");
-    const record = findUserByEmail(email);
+    const record = await findUserByEmail(email);
     const ok = record ? await Bun.password.verify(password, record.password_hash) : false;
     if (!record || !ok) {
       return html(
@@ -207,7 +207,7 @@ async function handle(req: Request): Promise<Response> {
         400,
       );
     }
-    const token = startSession(record.id);
+    const token = await startSession(record.id);
     return redirect(safeNext(next), sessionCookie(token));
   }
 
@@ -228,18 +228,18 @@ async function handle(req: Request): Promise<Response> {
     if (name.length < 2) error = "Add your name.";
     else if (!EMAIL_RE.test(email)) error = "Add a valid email address.";
     else if (password.length < 8) error = "Use a password with at least 8 characters.";
-    else if (findUserByEmail(email)) error = "An account with that email already exists. Log in instead.";
+    else if (await findUserByEmail(email)) error = "An account with that email already exists. Log in instead.";
 
     if (error) return html(renderAuth({ mode: "register", error, next, values }), 400);
 
     const hash = await Bun.password.hash(password);
-    const id = createUser(name, email, hash);
-    const token = startSession(id);
+    const id = await createUser(name, email, hash);
+    const token = await startSession(id);
     return redirect(safeNext(next), sessionCookie(token));
   }
 
   if (method === "POST" && path === "/logout") {
-    endSession(req);
+    await endSession(req);
     return redirect("/", clearSessionCookie());
   }
 
@@ -249,8 +249,8 @@ async function handle(req: Request): Promise<Response> {
     return html(
       renderDashboard({
         user,
-        courses: listCoursesByUser(user.id),
-        stats: instructorStats(user.id),
+        courses: await listCoursesByUser(user.id),
+        stats: await instructorStats(user.id),
         notice: noticeFrom(url),
       }),
     );
@@ -271,14 +271,14 @@ async function handle(req: Request): Promise<Response> {
     if (!user) return redirect("/login?next=%2Fdashboard%2Fnew");
     const { values, input, error } = readCourseForm(await req.formData());
     if (error || !input) return html(renderCourseForm({ user, mode: "new", values, error }), 400);
-    createCourse(user.id, input);
+    await createCourse(user.id, input);
     return redirect("/dashboard?notice=course-created");
   }
 
   /* ---------- course CRUD ---------- */
   let m = path.match(/^\/courses\/(\d+)\/edit$/);
   if (m && method === "GET") {
-    const course = getCourse(Number(m[1]));
+    const course = await getCourse(Number(m[1]));
     if (!course) return notFound(user);
     if (!user) return redirect(`/login?next=${encodeURIComponent(`/courses/${course.id}/edit`)}`);
     if (course.user_id !== user.id) return forbidden(user);
@@ -302,40 +302,40 @@ async function handle(req: Request): Promise<Response> {
   }
 
   if (m && method === "POST") {
-    const course = getCourse(Number(m[1]));
+    const course = await getCourse(Number(m[1]));
     if (!course) return notFound(user);
     if (!user) return redirect(`/login?next=${encodeURIComponent(`/courses/${course.id}/edit`)}`);
     if (course.user_id !== user.id) return forbidden(user);
     const { values, input, error } = readCourseForm(await req.formData());
     if (error || !input) return html(renderCourseForm({ user, mode: "edit", courseId: course.id, values, error }), 400);
-    updateCourse(course.id, input);
+    await updateCourse(course.id, input);
     return redirect("/dashboard?notice=course-updated");
   }
 
   m = path.match(/^\/courses\/(\d+)\/delete$/);
   if (m && method === "POST") {
-    const course = getCourse(Number(m[1]));
+    const course = await getCourse(Number(m[1]));
     if (!course) return notFound(user);
     if (!user) return redirect("/login?next=%2Fdashboard");
     if (course.user_id !== user.id) return forbidden(user);
-    deleteCourse(course.id);
+    await deleteCourse(course.id);
     return redirect("/dashboard?notice=course-deleted");
   }
 
   /* ---------- course detail & enroll ---------- */
   m = path.match(/^\/courses\/(\d+)$/);
   if (m && method === "GET") {
-    let course = getCourse(Number(m[1]));
+    let course = await getCourse(Number(m[1]));
     if (!course) return notFound(user);
     if (!user || user.id !== course.user_id) {
-      incrementViews(course.id);
+      await incrementViews(course.id);
       course = { ...course, views: course.views + 1 };
     }
     return html(
       renderCourse({
         user,
         course,
-        enrolled: user ? hasEnrollment(course.id, user.id) : false,
+        enrolled: user ? await hasEnrollment(course.id, user.id) : false,
         notice: noticeFrom(url),
       }),
     );
@@ -343,17 +343,17 @@ async function handle(req: Request): Promise<Response> {
 
   m = path.match(/^\/courses\/(\d+)\/enroll$/);
   if (m && method === "POST") {
-    const course = getCourse(Number(m[1]));
+    const course = await getCourse(Number(m[1]));
     if (!course) return notFound(user);
     if (!user) return redirect(`/login?next=${encodeURIComponent(`/courses/${course.id}`)}`);
     if (course.user_id === user.id) return redirect(`/courses/${course.id}`);
-    if (hasEnrollment(course.id, user.id)) return redirect(`/courses/${course.id}?notice=enrolled`);
+    if (await hasEnrollment(course.id, user.id)) return redirect(`/courses/${course.id}?notice=enrolled`);
 
     if (course.price_cents === 0) {
-      addEnrollment(course.id, user.id, 0);
+      await addEnrollment(course.id, user.id, 0);
       return redirect(`/courses/${course.id}?notice=enrolled`);
     }
-    const payment = createPayment({
+    const payment = await createPayment({
       userId: user.id,
       kind: "enroll",
       courseId: course.id,
@@ -366,14 +366,14 @@ async function handle(req: Request): Promise<Response> {
   /* ---------- boost ---------- */
   m = path.match(/^\/boost\/(\d+)$/);
   if (m && method === "GET") {
-    const course = getCourse(Number(m[1]));
+    const course = await getCourse(Number(m[1]));
     if (!course) return notFound(user);
     if (!user) return redirect(`/login?next=${encodeURIComponent(`/boost/${course.id}`)}`);
     if (course.user_id !== user.id) return forbidden(user);
     return html(renderBoost({ user, course }));
   }
   if (m && method === "POST") {
-    const course = getCourse(Number(m[1]));
+    const course = await getCourse(Number(m[1]));
     if (!course) return notFound(user);
     if (!user) return redirect(`/login?next=${encodeURIComponent(`/boost/${course.id}`)}`);
     if (course.user_id !== user.id) return forbidden(user);
@@ -383,7 +383,7 @@ async function handle(req: Request): Promise<Response> {
       return html(renderBoost({ user, course, error: "Choose a boost package." }), 400);
     }
     const tier = TIERS[tierKey as TierKey];
-    const payment = createPayment({
+    const payment = await createPayment({
       userId: user.id,
       kind: "boost",
       courseId: course.id,
@@ -396,30 +396,30 @@ async function handle(req: Request): Promise<Response> {
   /* ---------- checkout (demo payment) ---------- */
   m = path.match(/^\/checkout\/([a-f0-9-]{36})$/);
   if (m && method === "GET") {
-    const payment = getPayment(m[1]);
+    const payment = await getPayment(m[1]);
     if (!payment) return notFound(user);
     if (!user) return redirect(`/login?next=${encodeURIComponent(`/checkout/${payment.id}`)}`);
     if (payment.user_id !== user.id) return forbidden(user);
     if (payment.status !== "pending") return redirect("/dashboard");
-    const course = getCourse(payment.course_id);
+    const course = await getCourse(payment.course_id);
     if (!course) return notFound(user);
     return html(renderCheckout({ user, payment, course }));
   }
 
   m = path.match(/^\/checkout\/([a-f0-9-]{36})\/(pay|cancel)$/);
   if (m && method === "POST") {
-    const payment = getPayment(m[1]);
+    const payment = await getPayment(m[1]);
     if (!payment) return notFound(user);
     if (!user) return redirect(`/login?next=${encodeURIComponent(`/checkout/${payment.id}`)}`);
     if (payment.user_id !== user.id) return forbidden(user);
 
     if (m[2] === "cancel") {
-      cancelPayment(payment.id);
+      await cancelPayment(payment.id);
       return redirect("/dashboard?notice=payment-cancelled");
     }
 
     if (payment.status === "pending") {
-      settlePayment(payment);
+      await settlePayment(payment);
       if (payment.kind === "boost") return redirect("/dashboard?notice=boost-active");
       return redirect(`/courses/${payment.course_id}?notice=enrolled`);
     }

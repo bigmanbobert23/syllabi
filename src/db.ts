@@ -1,18 +1,90 @@
-import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createClient } from "@libsql/client";
 import { DEFAULT_ICON } from "./icons";
 
 // On Vercel the project folder is read-only; only /tmp can be written.
 const ON_VERCEL = Boolean(process.env.VERCEL);
 export const ROOT = ON_VERCEL ? process.cwd() : join(import.meta.dir, "..");
-const DATA_DIR = ON_VERCEL ? join(tmpdir(), "syllabi") : join(ROOT, "data");
-mkdirSync(DATA_DIR, { recursive: true });
 
-export const db = new Database(join(DATA_DIR, "app.db"), { create: true });
-db.exec("PRAGMA journal_mode = WAL");
-db.exec("PRAGMA foreign_keys = ON");
+// Production uses a hosted Turso database (TURSO_DATABASE_URL).
+// Local development uses a SQLite file in data/app.db.
+const TURSO_URL = process.env.TURSO_DATABASE_URL;
+
+type Args = (string | number | null)[];
+type RunResult = { lastInsertRowid: number; rowsAffected: number };
+
+export interface Db {
+  all<T>(sql: string, args?: Args): Promise<T[]>;
+  get<T>(sql: string, args?: Args): Promise<T | null>;
+  run(sql: string, args?: Args): Promise<RunResult>;
+  exec(sql: string): Promise<void>;
+  batch(stmts: { sql: string; args?: Args }[]): Promise<void>;
+}
+
+async function openLocalDb(): Promise<Db> {
+  const { Database } = await import("bun:sqlite");
+  const DATA_DIR = ON_VERCEL ? join(tmpdir(), "syllabi") : join(ROOT, "data");
+  mkdirSync(DATA_DIR, { recursive: true });
+  const raw = new Database(join(DATA_DIR, "app.db"), { create: true });
+  raw.exec("PRAGMA journal_mode = WAL");
+  raw.exec("PRAGMA foreign_keys = ON");
+  return {
+    async all<T>(sql: string, args: Args = []) {
+      return raw.query(sql).all(...args) as T[];
+    },
+    async get<T>(sql: string, args: Args = []) {
+      return (raw.query(sql).get(...args) as T | null) ?? null;
+    },
+    async run(sql: string, args: Args = []) {
+      const r = raw.query(sql).run(...args);
+      return { lastInsertRowid: Number(r.lastInsertRowid), rowsAffected: Number(r.changes) };
+    },
+    async exec(sql: string) {
+      raw.exec(sql);
+    },
+    async batch(stmts) {
+      raw.exec("BEGIN");
+      try {
+        for (const s of stmts) raw.query(s.sql).run(...(s.args ?? []));
+        raw.exec("COMMIT");
+      } catch (err) {
+        raw.exec("ROLLBACK");
+        throw err;
+      }
+    },
+  };
+}
+
+function openTursoDb(url: string): Db {
+  const client = createClient({ url, authToken: process.env.TURSO_AUTH_TOKEN });
+  return {
+    async all<T>(sql: string, args: Args = []) {
+      const res = await client.execute({ sql, args });
+      return res.rows as unknown as T[];
+    },
+    async get<T>(sql: string, args: Args = []) {
+      const res = await client.execute({ sql, args });
+      return (res.rows[0] as unknown as T) ?? null;
+    },
+    async run(sql: string, args: Args = []) {
+      const res = await client.execute({ sql, args });
+      return { lastInsertRowid: Number(res.lastInsertRowid ?? 0), rowsAffected: Number(res.rowsAffected ?? 0) };
+    },
+    async exec(sql: string) {
+      await client.executeMultiple(sql);
+    },
+    async batch(stmts) {
+      const list = stmts.map((s) => ({ sql: s.sql, args: s.args ?? [] }));
+      for (let i = 0; i < list.length; i += 80) {
+        await client.batch(list.slice(i, i + 80), "write");
+      }
+    },
+  };
+}
+
+export const db: Db = TURSO_URL ? openTursoDb(TURSO_URL) : await openLocalDb();
 
 const DAY = 86_400_000;
 
@@ -80,7 +152,7 @@ export type Payment = {
   paid_at: number | null;
 };
 
-db.exec(`
+await db.exec(`
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
@@ -140,9 +212,9 @@ CREATE TABLE IF NOT EXISTS payments (
 `);
 
 // Older databases were created before courses had an icon column.
-const courseColumns = db.query("PRAGMA table_info(courses)").all() as { name: string }[];
+const courseColumns = await db.all<{ name: string }>("PRAGMA table_info(courses)");
 if (!courseColumns.some((col) => col.name === "icon")) {
-  db.exec(`ALTER TABLE courses ADD COLUMN icon TEXT NOT NULL DEFAULT '${DEFAULT_ICON}'`);
+  await db.exec(`ALTER TABLE courses ADD COLUMN icon TEXT NOT NULL DEFAULT '${DEFAULT_ICON}'`);
 }
 
 /* ------------------------------------------------------------------ */
@@ -168,47 +240,47 @@ function rankCompare(a: CourseCard, b: CourseCard): number {
 /* Users                                                               */
 /* ------------------------------------------------------------------ */
 
-export function findUserByEmail(email: string): UserRecord | null {
-  return (db.query("SELECT * FROM users WHERE email = ?").get(email) as UserRecord | null) ?? null;
+export async function findUserByEmail(email: string): Promise<UserRecord | null> {
+  return await db.get<UserRecord>("SELECT * FROM users WHERE email = ?", [email]);
 }
 
-export function createUser(name: string, email: string, passwordHash: string): number {
-  const res = db
-    .query("INSERT INTO users (name, email, password_hash, created_at) VALUES (?,?,?,?)")
-    .run(name, email, passwordHash, Date.now());
-  return Number(res.lastInsertRowid);
+export async function createUser(name: string, email: string, passwordHash: string): Promise<number> {
+  const res = await db.run(
+    "INSERT INTO users (name, email, password_hash, created_at) VALUES (?,?,?,?)",
+    [name, email, passwordHash, Date.now()],
+  );
+  return res.lastInsertRowid;
 }
 
 /* ------------------------------------------------------------------ */
 /* Courses                                                             */
 /* ------------------------------------------------------------------ */
 
-export function listCourses(): CourseCard[] {
+export async function listCourses(): Promise<CourseCard[]> {
   const now = Date.now();
-  const rows = db
-    .query(
+  const rows = await db.all<CourseCard>(
       `SELECT c.id, c.user_id, c.title, c.category, c.level, c.summary, c.description, c.lessons, c.icon,
         c.price_cents, c.views, c.created_at, u.name AS instructor,
         (SELECT COUNT(*) FROM enrollments e WHERE e.course_id = c.id) AS students,
-        (SELECT b.tier FROM boosts b WHERE b.course_id = c.id AND b.ends_at > ?1
+        (SELECT b.tier FROM boosts b WHERE b.course_id = c.id AND b.ends_at > ?
            ORDER BY CASE b.tier WHEN 'spotlight' THEN 3 WHEN 'growth' THEN 2 ELSE 1 END DESC LIMIT 1) AS boost_tier,
-        (SELECT MAX(b.ends_at) FROM boosts b WHERE b.course_id = c.id AND b.ends_at > ?1) AS boost_ends_at
+        (SELECT MAX(b.ends_at) FROM boosts b WHERE b.course_id = c.id AND b.ends_at > ?) AS boost_ends_at
       FROM courses c JOIN users u ON u.id = c.user_id`,
-    )
-    .all(now) as CourseCard[];
+      [now, now],
+    );
   return rows.sort(rankCompare);
 }
 
-export function getCourse(id: number): CourseCard | null {
-  return listCourses().find((c) => c.id === id) ?? null;
+export async function getCourse(id: number): Promise<CourseCard | null> {
+  return (await listCourses()).find((c) => c.id === id) ?? null;
 }
 
-export function listCoursesByUser(userId: number): CourseCard[] {
-  return listCourses().filter((c) => c.user_id === userId);
+export async function listCoursesByUser(userId: number): Promise<CourseCard[]> {
+  return (await listCourses()).filter((c) => c.user_id === userId);
 }
 
-export function incrementViews(id: number): void {
-  db.query("UPDATE courses SET views = views + 1 WHERE id = ?").run(id);
+export async function incrementViews(id: number): Promise<void> {
+  await db.run("UPDATE courses SET views = views + 1 WHERE id = ?", [id]);
 }
 
 export type CourseInput = {
@@ -222,13 +294,11 @@ export type CourseInput = {
   price_cents: number;
 };
 
-export function createCourse(userId: number, data: CourseInput): number {
-  const res = db
-    .query(
-      `INSERT INTO courses (user_id, title, category, level, summary, description, lessons, icon, price_cents, views, created_at)
+export async function createCourse(userId: number, data: CourseInput): Promise<number> {
+  const res = await db.run(
+    `INSERT INTO courses (user_id, title, category, level, summary, description, lessons, icon, price_cents, views, created_at)
        VALUES (?,?,?,?,?,?,?,?,?,0,?)`,
-    )
-    .run(
+    [
       userId,
       data.title,
       data.category,
@@ -239,111 +309,109 @@ export function createCourse(userId: number, data: CourseInput): number {
       data.icon,
       data.price_cents,
       Date.now(),
-    );
-  return Number(res.lastInsertRowid);
+    ],
+  );
+  return res.lastInsertRowid;
 }
 
-export function updateCourse(id: number, data: CourseInput): void {
-  db.query(
+export async function updateCourse(id: number, data: CourseInput): Promise<void> {
+  await db.run(
     `UPDATE courses SET title = ?, category = ?, level = ?, summary = ?, description = ?, lessons = ?, icon = ?, price_cents = ?
      WHERE id = ?`,
-  ).run(data.title, data.category, data.level, data.summary, data.description, data.lessons, data.icon, data.price_cents, id);
+    [data.title, data.category, data.level, data.summary, data.description, data.lessons, data.icon, data.price_cents, id],
+  );
 }
 
-export function deleteCourse(id: number): void {
-  db.query("DELETE FROM courses WHERE id = ?").run(id);
+export async function deleteCourse(id: number): Promise<void> {
+  await db.run("DELETE FROM courses WHERE id = ?", [id]);
 }
 
 /* ------------------------------------------------------------------ */
 /* Enrollments                                                         */
 /* ------------------------------------------------------------------ */
 
-export function hasEnrollment(courseId: number, userId: number): boolean {
-  const row = db.query("SELECT 1 AS x FROM enrollments WHERE course_id = ? AND user_id = ? LIMIT 1").get(courseId, userId);
+export async function hasEnrollment(courseId: number, userId: number): Promise<boolean> {
+  const row = await db.get<{ x: number }>("SELECT 1 AS x FROM enrollments WHERE course_id = ? AND user_id = ? LIMIT 1", [courseId, userId]);
   return row !== null;
 }
 
-export function addEnrollment(courseId: number, userId: number, amountCents: number): void {
-  if (hasEnrollment(courseId, userId)) return;
-  db.query("INSERT INTO enrollments (course_id, user_id, amount_cents, created_at) VALUES (?,?,?,?)").run(
+export async function addEnrollment(courseId: number, userId: number, amountCents: number): Promise<void> {
+  if (await hasEnrollment(courseId, userId)) return;
+  await db.run("INSERT INTO enrollments (course_id, user_id, amount_cents, created_at) VALUES (?,?,?,?)", [
     courseId,
     userId,
     amountCents,
     Date.now(),
-  );
+  ]);
 }
 
 /* ------------------------------------------------------------------ */
 /* Boosts & payments                                                   */
 /* ------------------------------------------------------------------ */
 
-export function getActiveBoost(courseId: number): { tier: string; ends_at: number } | null {
-  return (
-    (db
-      .query(
-        `SELECT tier, ends_at FROM boosts WHERE course_id = ? AND ends_at > ?
-         ORDER BY CASE tier WHEN 'spotlight' THEN 3 WHEN 'growth' THEN 2 ELSE 1 END DESC, ends_at DESC LIMIT 1`,
-      )
-      .get(courseId, Date.now()) as { tier: string; ends_at: number } | null) ?? null
+export async function getActiveBoost(courseId: number): Promise<{ tier: string; ends_at: number } | null> {
+  return await db.get<{ tier: string; ends_at: number }>(
+    `SELECT tier, ends_at FROM boosts WHERE course_id = ? AND ends_at > ?
+     ORDER BY CASE tier WHEN 'spotlight' THEN 3 WHEN 'growth' THEN 2 ELSE 1 END DESC, ends_at DESC LIMIT 1`,
+    [courseId, Date.now()],
   );
 }
 
-export function createPayment(p: { userId: number; kind: "boost" | "enroll"; courseId: number; tier: string | null; amountCents: number }): Payment {
+export async function createPayment(p: { userId: number; kind: "boost" | "enroll"; courseId: number; tier: string | null; amountCents: number }): Promise<Payment> {
   const id = crypto.randomUUID();
-  db.query(
+  await db.run(
     "INSERT INTO payments (id, user_id, kind, course_id, tier, amount_cents, status, created_at) VALUES (?,?,?,?,?,?,'pending',?)",
-  ).run(id, p.userId, p.kind, p.courseId, p.tier, p.amountCents, Date.now());
-  return getPayment(id)!;
+    [id, p.userId, p.kind, p.courseId, p.tier, p.amountCents, Date.now()],
+  );
+  return (await getPayment(id))!;
 }
 
-export function getPayment(id: string): Payment | null {
-  return (db.query("SELECT * FROM payments WHERE id = ?").get(id) as Payment | null) ?? null;
+export async function getPayment(id: string): Promise<Payment | null> {
+  return await db.get<Payment>("SELECT * FROM payments WHERE id = ?", [id]);
 }
 
-export function cancelPayment(id: string): void {
-  db.query("UPDATE payments SET status = 'cancelled' WHERE id = ? AND status = 'pending'").run(id);
+export async function cancelPayment(id: string): Promise<void> {
+  await db.run("UPDATE payments SET status = 'cancelled' WHERE id = ? AND status = 'pending'", [id]);
 }
 
 /**
  * Demo checkout settlement: marks the payment as paid and applies it.
  * Swap this function for a real provider webhook when payments go live.
  */
-export function settlePayment(p: Payment): void {
+export async function settlePayment(p: Payment): Promise<void> {
   if (p.status !== "pending") return;
   const now = Date.now();
 
   if (p.kind === "boost") {
     const tierKey = (p.tier ?? "starter") as TierKey;
     const tier = TIERS[tierKey] ?? TIERS.starter;
-    const last = db.query("SELECT MAX(ends_at) AS ends_at FROM boosts WHERE course_id = ?").get(p.course_id) as {
-      ends_at: number | null;
-    };
+    const last = await db.get<{ ends_at: number | null }>("SELECT MAX(ends_at) AS ends_at FROM boosts WHERE course_id = ?", [p.course_id]);
     const start = Math.max(now, last?.ends_at ?? 0);
-    db.query(
+    await db.run(
       "INSERT INTO boosts (course_id, tier, days, price_cents, starts_at, ends_at, created_at) VALUES (?,?,?,?,?,?,?)",
-    ).run(p.course_id, tierKey, tier.days, p.amount_cents, start, start + tier.days * DAY, now);
+      [p.course_id, tierKey, tier.days, p.amount_cents, start, start + tier.days * DAY, now],
+    );
   } else if (p.kind === "enroll") {
-    addEnrollment(p.course_id, p.user_id, p.amount_cents);
+    await addEnrollment(p.course_id, p.user_id, p.amount_cents);
   }
 
-  db.query("UPDATE payments SET status = 'paid', paid_at = ? WHERE id = ?").run(now, p.id);
+  await db.run("UPDATE payments SET status = 'paid', paid_at = ? WHERE id = ?", [now, p.id]);
 }
 
 /* ------------------------------------------------------------------ */
 /* Dashboard stats                                                     */
 /* ------------------------------------------------------------------ */
 
-export function instructorStats(userId: number): { courses: number; students: number; earnings_cents: number } {
-  const row = db
-    .query(
-      `SELECT
+export async function instructorStats(userId: number): Promise<{ courses: number; students: number; earnings_cents: number }> {
+  const row = await db.get<{ courses: number; students: number; earnings_cents: number }>(
+    `SELECT
          COUNT(*) AS courses,
          COALESCE(SUM((SELECT COUNT(*) FROM enrollments e WHERE e.course_id = c.id)), 0) AS students,
          COALESCE(SUM((SELECT COALESCE(SUM(e.amount_cents), 0) FROM enrollments e WHERE e.course_id = c.id)), 0) AS earnings_cents
        FROM courses c WHERE c.user_id = ?`,
-    )
-    .get(userId) as { courses: number; students: number; earnings_cents: number };
-  return row;
+    [userId],
+  );
+  return row!;
 }
 
 /* ------------------------------------------------------------------ */
@@ -589,62 +657,73 @@ const SEED_USERS: { name: string; email: string; courses: SeedCourse[] }[] = [
   },
 ];
 
-function seedIfEmpty(): void {
-  const row = db.query("SELECT COUNT(*) AS n FROM users").get() as { n: number };
-  if (row.n > 0) return;
+async function seedIfEmpty(): Promise<void> {
+  const row = await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users");
+  if ((row?.n ?? 0) > 0) return;
 
   const hash = Bun.password.hashSync("demo1234");
   const now = Date.now();
   const day = DAY;
+  const stmts: { sql: string; args: Args }[] = [];
 
-  db.exec("BEGIN");
-  try {
-    SEED_USERS.forEach((u, i) => {
-      const userId = createUser(u.name, u.email, hash);
-      db.query("UPDATE users SET created_at = ? WHERE id = ?").run(now - (SEED_USERS.length - i) * 9 * day, userId);
+  let nextCourseId = 1;
+  let boostedId: number | null = null;
 
-      u.courses.forEach((c, j) => {
-        const res = db
-          .query(
-            `INSERT INTO courses (user_id, title, category, level, summary, description, lessons, icon, price_cents, views, created_at)
-             VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-          )
-          .run(
-            userId,
-            c.title,
-            c.category,
-            c.level,
-            c.summary,
-            c.description,
-            c.lessons.join("\n"),
-            c.icon,
-            c.price * 100,
-            c.views,
-            now - (SEED_USERS.length - i + j) * 2 * day,
-          );
-        const courseId = Number(res.lastInsertRowid);
-
-        // Seeded students are represented as anonymous enrollment rows.
-        const insertEnrollment = db.query(
-          "INSERT INTO enrollments (course_id, user_id, amount_cents, created_at) VALUES (?, NULL, ?, ?)",
-        );
-        for (let k = 0; k < c.students; k++) {
-          insertEnrollment.run(courseId, c.price * 100, now - Math.floor(((k + 1) / c.students) * 30 * day));
-        }
-      });
+  SEED_USERS.forEach((u, i) => {
+    const userId = i + 1;
+    stmts.push({
+      sql: "INSERT INTO users (id, name, email, password_hash, created_at) VALUES (?,?,?,?,?)",
+      args: [userId, u.name, u.email, hash, now - (SEED_USERS.length - i) * 9 * day],
     });
 
-    // One active boost so the Featured section is visible from the start.
-    const boosted = db.query("SELECT id FROM courses WHERE title = ?").get("Short Video Without a Studio") as { id: number };
-    db.query(
-      "INSERT INTO boosts (course_id, tier, days, price_cents, starts_at, ends_at, created_at) VALUES (?,?,?,?,?,?,?)",
-    ).run(boosted.id, "starter", 7, 900, now - 2 * day, now + 5 * day, now - 2 * day);
+    u.courses.forEach((c, j) => {
+      const courseId = nextCourseId++;
+      if (c.title === "Short Video Without a Studio") boostedId = courseId;
+      stmts.push({
+        sql: `INSERT INTO courses (id, user_id, title, category, level, summary, description, lessons, icon, price_cents, views, created_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+        args: [
+          courseId,
+          userId,
+          c.title,
+          c.category,
+          c.level,
+          c.summary,
+          c.description,
+          c.lessons.join("\n"),
+          c.icon,
+          c.price * 100,
+          c.views,
+          now - (SEED_USERS.length - i + j) * 2 * day,
+        ],
+      });
 
-    db.exec("COMMIT");
+      // Seeded students are represented as anonymous enrollment rows.
+      for (let k = 0; k < c.students; k++) {
+        stmts.push({
+          sql: "INSERT INTO enrollments (course_id, user_id, amount_cents, created_at) VALUES (?, NULL, ?, ?)",
+          args: [courseId, c.price * 100, now - Math.floor(((k + 1) / c.students) * 30 * day)],
+        });
+      }
+    });
+  });
+
+  // One active boost so the Featured section is visible from the start.
+  if (boostedId !== null) {
+    stmts.push({
+      sql: "INSERT INTO boosts (course_id, tier, days, price_cents, starts_at, ends_at, created_at) VALUES (?,?,?,?,?,?,?)",
+      args: [boostedId, "starter", 7, 900, now - 2 * day, now + 5 * day, now - 2 * day],
+    });
+  }
+
+  try {
+    await db.batch(stmts);
   } catch (err) {
-    db.exec("ROLLBACK");
+    // Another instance may have seeded at the same time.
+    const check = await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM users");
+    if ((check?.n ?? 0) > 0) return;
     throw err;
   }
 }
 
-seedIfEmpty();
+await seedIfEmpty();

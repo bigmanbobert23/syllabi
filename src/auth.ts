@@ -3,7 +3,7 @@ import { db } from "./db";
 export type User = { id: number; name: string; email: string };
 
 const COOKIE = "syllabi_sid";
-const SESSION_MS = 30 * 86_400_000;
+const SESSION_MS = 365 * 86_400_000;
 
 export function parseCookies(header: string | null): Record<string, string> {
   const out: Record<string, string> = {};
@@ -22,31 +22,31 @@ export function parseCookies(header: string | null): Record<string, string> {
   return out;
 }
 
-export function currentUser(req: Request): User | null {
+export async function currentUser(req: Request): Promise<User | null> {
   const token = parseCookies(req.headers.get("cookie"))[COOKIE];
   if (!token) return null;
-  const row = db
-    .query(
-      `SELECT u.id, u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id
-       WHERE s.token = ? AND s.expires_at > ?`,
-    )
-    .get(token, Date.now()) as User | null;
+  const row = await db.get<User>(
+    `SELECT u.id, u.name, u.email FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.token = ? AND s.expires_at > ?`,
+    [token, Date.now()],
+  );
   return row ?? null;
 }
 
-export function startSession(userId: number): string {
+export async function startSession(userId: number): Promise<string> {
   const token = crypto.randomUUID();
-  db.query("INSERT INTO sessions (token, user_id, expires_at) VALUES (?,?,?)").run(token, userId, Date.now() + SESSION_MS);
+  await db.run("INSERT INTO sessions (token, user_id, expires_at) VALUES (?,?,?)", [token, userId, Date.now() + SESSION_MS]);
   return token;
 }
 
-export function endSession(req: Request): void {
+export async function endSession(req: Request): Promise<void> {
   const token = parseCookies(req.headers.get("cookie"))[COOKIE];
-  if (token) db.query("DELETE FROM sessions WHERE token = ?").run(token);
+  if (token) await db.run("DELETE FROM sessions WHERE token = ?", [token]);
 }
 
 export function sessionCookie(token: string): string {
-  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_MS / 1000)}`;
+  const secure = process.env.VERCEL ? "; Secure" : "";
+  return `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_MS / 1000)}${secure}`;
 }
 
 export function clearSessionCookie(): string {
